@@ -685,6 +685,11 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
             if session_id != current_active_session {
+                log::info!(
+                    "active session changed from {} to {}",
+                    session_id,
+                    current_active_session
+                );
                 session_id = current_active_session;
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);

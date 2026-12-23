@@ -1643,6 +1643,34 @@ impl Config {
         Self::set_trusted_devices(Default::default());
     }
 
+    /// Read from disk on every call: on Windows the server process is replaced on each
+    /// session change (log off, user switch), so a cached copy would not be shared.
+    pub fn get_tfa_grace() -> Vec<TfaGrace> {
+        let store = Config::load_::<TfaGraceStore>(TFA_GRACE_SUFFIX);
+        // Entries that were not encrypted by this machine are ignored.
+        let (entries, decrypted, _) = decrypt_str_or_original(&store.entries, PASSWORD_ENC_VERSION);
+        if !decrypted {
+            return Default::default();
+        }
+        serde_json::from_str(&entries).unwrap_or_else(|err| {
+            log::error!("Failed to parse 2FA grace entries: {err}");
+            Default::default()
+        })
+    }
+
+    pub fn set_tfa_grace(entries: &[TfaGrace]) {
+        const MAX_LEN: usize = 1024 * 1024;
+        let entries = match serde_json::to_string(entries) {
+            Ok(entries) => entries,
+            Err(err) => {
+                log::error!("Failed to serialize 2FA grace entries: {err}");
+                return;
+            }
+        };
+        let entries = encrypt_str_or_original(&entries, PASSWORD_ENC_VERSION, MAX_LEN);
+        Config::store_(&TfaGraceStore { entries }, TFA_GRACE_SUFFIX);
+    }
+
     pub fn get() -> Config {
         return CONFIG.read().unwrap().clone();
     }
@@ -2716,6 +2744,32 @@ impl TrustedDevice {
     }
 }
 
+const TFA_GRACE_SUFFIX: &str = "_2fa_grace";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TfaGraceStore {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    entries: String,
+}
+
+/// A controlling peer that recently passed 2FA on this device.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize, Clone)]
+pub struct TfaGrace {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    /// Wall-clock milliseconds, since it has to outlive the process.
+    pub time: i64,
+}
+
+impl TfaGrace {
+    /// An entry from the future (the clock was set back) is not valid.
+    pub fn is_valid(&self, now: i64, timeout: std::time::Duration) -> bool {
+        let elapsed = now.saturating_sub(self.time);
+        elapsed >= 0 && (elapsed as u128) < timeout.as_millis()
+    }
+}
+
 deserialize_default!(deserialize_string, String);
 deserialize_default!(deserialize_bool, bool);
 deserialize_default!(deserialize_i32, i32);
@@ -3301,6 +3355,20 @@ mod tests {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
+    }
+
+    #[test]
+    fn test_tfa_grace_validity() {
+        let timeout = std::time::Duration::from_secs(600);
+        let grace = TfaGrace {
+            time: 1_000_000,
+            ..Default::default()
+        };
+        assert!(grace.is_valid(1_000_000, timeout));
+        assert!(grace.is_valid(1_599_999, timeout));
+        assert!(!grace.is_valid(1_600_000, timeout));
+        assert!(!grace.is_valid(999_999, timeout));
+        assert!(!grace.is_valid(1_000_000, std::time::Duration::ZERO));
     }
 
     #[test]
