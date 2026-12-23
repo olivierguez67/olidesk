@@ -1643,6 +1643,34 @@ impl Config {
         Self::set_trusted_devices(Default::default());
     }
 
+    /// Read from disk on every call: on Windows the server process is replaced on each
+    /// session change (log off, user switch), so a cached copy would not be shared.
+    pub fn get_tfa_grace() -> Vec<TfaGrace> {
+        let store = Config::load_::<TfaGraceStore>(TFA_GRACE_SUFFIX);
+        // Entries that were not encrypted by this machine are ignored.
+        let (entries, decrypted, _) = decrypt_str_or_original(&store.entries, PASSWORD_ENC_VERSION);
+        if !decrypted {
+            return Default::default();
+        }
+        serde_json::from_str(&entries).unwrap_or_else(|err| {
+            log::error!("Failed to parse 2FA grace entries: {err}");
+            Default::default()
+        })
+    }
+
+    pub fn set_tfa_grace(entries: &[TfaGrace]) {
+        const MAX_LEN: usize = 1024 * 1024;
+        let entries = match serde_json::to_string(entries) {
+            Ok(entries) => entries,
+            Err(err) => {
+                log::error!("Failed to serialize 2FA grace entries: {err}");
+                return;
+            }
+        };
+        let entries = encrypt_str_or_original(&entries, PASSWORD_ENC_VERSION, MAX_LEN);
+        Config::store_(&TfaGraceStore { entries }, TFA_GRACE_SUFFIX);
+    }
+
     pub fn get() -> Config {
         return CONFIG.read().unwrap().clone();
     }
@@ -2716,6 +2744,42 @@ impl TrustedDevice {
     }
 }
 
+const TFA_GRACE_SUFFIX: &str = "_2fa_grace";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TfaGraceStore {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    entries: String,
+}
+
+/// A controlling peer that recently passed 2FA on this device.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize, Clone)]
+pub struct TfaGrace {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    /// When the 2FA code was entered. This and `last_seen` are wall-clock milliseconds, since
+    /// they have to outlive the process.
+    pub verified: i64,
+    /// When the peer was last connected.
+    pub last_seen: i64,
+}
+
+impl TfaGrace {
+    /// Hard limit since the code was entered, however recently the peer was connected.
+    pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+
+    /// Whether the peer was connected within `timeout` and entered its code within `MAX_AGE`.
+    /// Times in the future (the clock was set back) are not valid.
+    pub fn is_valid(&self, now: i64, timeout: std::time::Duration) -> bool {
+        let within = |since: i64, limit: std::time::Duration| {
+            let elapsed = now.saturating_sub(since);
+            elapsed >= 0 && (elapsed as u128) < limit.as_millis()
+        };
+        within(self.last_seen, timeout) && within(self.verified, Self::MAX_AGE)
+    }
+}
+
 deserialize_default!(deserialize_string, String);
 deserialize_default!(deserialize_bool, bool);
 deserialize_default!(deserialize_i32, i32);
@@ -3301,6 +3365,31 @@ mod tests {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
+    }
+
+    #[test]
+    fn test_tfa_grace_validity() {
+        const MINUTE: i64 = 60 * 1000;
+        const HOUR: i64 = 60 * MINUTE;
+        let timeout = std::time::Duration::from_secs(30 * 60);
+        let start = 1000 * HOUR;
+        let grace = |last_seen: i64| TfaGrace {
+            verified: start,
+            last_seen,
+            ..Default::default()
+        };
+        // Counts from the last time connected, not from the code.
+        assert!(grace(start).is_valid(start, timeout));
+        assert!(grace(start).is_valid(start + 30 * MINUTE - 1, timeout));
+        assert!(!grace(start).is_valid(start + 30 * MINUTE, timeout));
+        assert!(grace(start + 3 * HOUR).is_valid(start + 3 * HOUR + 29 * MINUTE, timeout));
+        // But never past the hard limit since the code, even while connected.
+        let last_seen = start + 4 * HOUR - 1;
+        assert!(grace(last_seen).is_valid(last_seen, timeout));
+        assert!(!grace(last_seen).is_valid(start + 4 * HOUR, timeout));
+        // Clock set back, and grace period disabled.
+        assert!(!grace(start).is_valid(start - 1, timeout));
+        assert!(!grace(start).is_valid(start, std::time::Duration::ZERO));
     }
 
     #[test]

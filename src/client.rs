@@ -1900,10 +1900,11 @@ impl LoginConfigHandler {
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
                 // Per-peer "force-always-relay" (above) is unset for most peers --
                 // nothing in this codebase exposed a UI to set it before this.
-                // This global default (Settings > Network > "Always connect via
-                // relay") is what most NAT'd-fleet users actually want: skip the
-                // ~1 minute direct-then-fallback-to-relay wait on every single
-                // connection, without configuring each peer individually. Uses
+                // This global default (Settings > General > "Always connect via
+                // relay", on unless unticked) is what most NAT'd-fleet users
+                // actually want: skip the ~1 minute direct-then-fallback-to-relay
+                // wait on every single connection, without configuring each peer
+                // individually. Uses
                 // the same Config store (not LocalConfig) as every other
                 // Network-section toggle in this app (allow-websocket,
                 // allow-insecure-tls-fallback, ...), so it's consistent with
@@ -2638,7 +2639,9 @@ impl LoginConfigHandler {
                     .insert("other-server-key".to_owned(), c.clone());
             }
         }
-        if self.force_relay {
+        // Not when it only follows the global setting: saving it here would keep this peer on
+        // relay after the global setting is turned off.
+        if self.force_relay && !Config::get_bool_option("force-always-relay") {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
