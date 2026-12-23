@@ -76,6 +76,9 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
 /// comes back. A connection that says nothing at all goes at the 30 s idle timeout already.
 const LOGIN_GRACE: Duration = Duration::from_secs(180);
+
+/// How often an open connection extends the 2FA grace period of its peer.
+const TFA_GRACE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Connections between accept and authorization, across every transport: the resource bound.
 /// At this many a further arrival is refused and the oldest is told to go, one at a time.
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
@@ -423,6 +426,8 @@ pub struct Connection {
     lr: LoginRequest,
     peer_argb: u32,
     session_last_recv_time: Option<Arc<Mutex<Instant>>>,
+    // When this connection last extended the 2FA grace period; `None` if it doesn't.
+    tfa_grace_refreshed: Option<Instant>,
     chat_unanswered: bool,
     file_transferred: bool,
     #[cfg(windows)]
@@ -609,6 +614,7 @@ impl Connection {
             lr: Default::default(),
             peer_argb: 0u32,
             session_last_recv_time: None,
+            tfa_grace_refreshed: None,
             chat_unanswered: false,
             file_transferred: false,
             #[cfg(windows)]
@@ -1002,16 +1008,6 @@ impl Connection {
                             Ok(bytes) => {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
-                                // Deliberately not extending the 2FA grace here (unlike
-                                // session_last_recv_time just above, a different, 30-second
-                                // cache): the 2FA grace window is
-                                // meant to count down from the last successful 2FA verification,
-                                // not from ongoing connection activity. Refreshing it on every
-                                // packet -- including passive keepalives -- let an open idle
-                                // session hold the grace window open indefinitely. touch_tfa_grace()
-                                // still runs where it already did, on a successful 2FA code
-                                // (Auth2fa handler) and when an already-valid grace lets a new
-                                // connection back in without one (send_logon_response_and_keep_alive).
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                                     if !conn.on_message(msg_in).await {
                                         break;
@@ -1149,6 +1145,11 @@ impl Connection {
                     #[cfg(windows)]
                     conn.portable_check();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
+                    // Saved regularly, not only in on_close: a Windows session change exits this
+                    // process without closing the connections first.
+                    if conn.tfa_grace_refreshed.map_or(false, |t| t.elapsed() >= TFA_GRACE_REFRESH_INTERVAL) {
+                        conn.refresh_tfa_grace();
+                    }
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
                             conn.send_close_reason_no_retry("Connection failed due to inactivity").await;
@@ -1688,9 +1689,8 @@ impl Connection {
         self.authorized = true;
         self.unauthorized_id = None;
         if need_2fa {
-            // Passed the gate above without entering a code, so restart the grace period from
-            // this login.
-            self.touch_tfa_grace();
+            // Passed the gate above without entering a code.
+            self.refresh_tfa_grace();
         }
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
@@ -2382,16 +2382,15 @@ impl Connection {
         false
     }
 
-    // How long after a peer last passed the 2FA gate we skip asking for a new code.
-    // Set the local option "2fa-grace-minutes" to change it; "0" restores the old behavior of
-    // always asking. Capped at a day so a typo cannot disable 2FA indefinitely.
+    // How long after a 2FA-verified peer was last connected we skip asking for a new code, within
+    // `TfaGrace::MAX_AGE` of the code itself. Set the option "2fa-grace-minutes" to change it;
+    // "0" always asks.
     fn tfa_grace_timeout() -> Duration {
         const DEFAULT_MINUTES: u64 = 30;
-        const MAX_MINUTES: u64 = 24 * 60;
         let minutes = Config::get_option("2fa-grace-minutes")
             .parse::<u64>()
             .unwrap_or(DEFAULT_MINUTES);
-        Duration::from_secs(minutes.min(MAX_MINUTES) * 60)
+        Duration::from_secs(minutes.saturating_mul(60)).min(TfaGrace::MAX_AGE)
     }
 
     // Unlike `SessionKey` this does not include `session_id`, so closing the remote window and
@@ -2431,17 +2430,19 @@ impl Connection {
         let now = get_time();
         let is_recent = grace.is_valid(now, timeout);
         log::info!(
-            "2FA {}: {} passed it {}s ago, grace period is {}s",
+            "2FA {}: {} last connected {}s ago (limit {}s), code entered {}s ago (limit {}s)",
             if is_recent { "skipped" } else { "required" },
             self.lr.my_id,
-            now.saturating_sub(grace.time) / 1000,
-            timeout.as_secs()
+            now.saturating_sub(grace.last_seen) / 1000,
+            timeout.as_secs(),
+            now.saturating_sub(grace.verified) / 1000,
+            TfaGrace::MAX_AGE.as_secs()
         );
         is_recent
     }
 
-    // Starts or extends the grace period.
-    fn touch_tfa_grace(&self) {
+    // Called once the peer has entered a valid code.
+    fn start_tfa_grace(&mut self) {
         let timeout = Self::tfa_grace_timeout();
         if timeout.is_zero() {
             return;
@@ -2454,13 +2455,35 @@ impl Connection {
             id: self.lr.my_id.clone(),
             name: self.lr.my_name.clone(),
             platform: self.lr.my_platform.clone(),
-            time: now,
+            verified: now,
+            last_seen: now,
         });
         Config::set_tfa_grace(&entries);
+        self.tfa_grace_refreshed = Some(Instant::now());
         log::info!("2FA grace period started for {}", self.lr.my_id);
     }
 
-    fn end_tfa_grace(&self) {
+    // Records that the peer is still connected. Only ever extends an entry that is still valid, so
+    // neither staying connected nor reconnecting gets past `TfaGrace::MAX_AGE`.
+    fn refresh_tfa_grace(&mut self) {
+        let timeout = Self::tfa_grace_timeout();
+        let now = get_time();
+        let _lock = TFA_GRACE_LOCK.lock().unwrap();
+        let mut entries = Config::get_tfa_grace();
+        let entry = entries
+            .iter_mut()
+            .find(|g| self.is_tfa_grace_peer(g) && g.is_valid(now, timeout));
+        let Some(entry) = entry else {
+            self.tfa_grace_refreshed = None;
+            return;
+        };
+        entry.last_seen = now;
+        Config::set_tfa_grace(&entries);
+        self.tfa_grace_refreshed = Some(Instant::now());
+    }
+
+    fn end_tfa_grace(&mut self) {
+        self.tfa_grace_refreshed = None;
         let _lock = TFA_GRACE_LOCK.lock().unwrap();
         let mut entries = Config::get_tfa_grace();
         let len = entries.len();
@@ -2850,7 +2873,7 @@ impl Connection {
                         self.update_failure(failure, true, 1);
                         self.require_2fa.take();
                         raii::AuthedConnID::set_session_2fa(self.session_key());
-                        self.touch_tfa_grace();
+                        self.start_tfa_grace();
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
@@ -4864,6 +4887,9 @@ impl Connection {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        if self.tfa_grace_refreshed.is_some() {
+            self.refresh_tfa_grace();
+        }
         if lock && self.lock_after_session_end && self.keyboard {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lock_screen().await;

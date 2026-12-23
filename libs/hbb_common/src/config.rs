@@ -2758,15 +2758,25 @@ pub struct TfaGrace {
     pub id: String,
     pub name: String,
     pub platform: String,
-    /// Wall-clock milliseconds, since it has to outlive the process.
-    pub time: i64,
+    /// When the 2FA code was entered. This and `last_seen` are wall-clock milliseconds, since
+    /// they have to outlive the process.
+    pub verified: i64,
+    /// When the peer was last connected.
+    pub last_seen: i64,
 }
 
 impl TfaGrace {
-    /// An entry from the future (the clock was set back) is not valid.
+    /// Hard limit since the code was entered, however recently the peer was connected.
+    pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+
+    /// Whether the peer was connected within `timeout` and entered its code within `MAX_AGE`.
+    /// Times in the future (the clock was set back) are not valid.
     pub fn is_valid(&self, now: i64, timeout: std::time::Duration) -> bool {
-        let elapsed = now.saturating_sub(self.time);
-        elapsed >= 0 && (elapsed as u128) < timeout.as_millis()
+        let within = |since: i64, limit: std::time::Duration| {
+            let elapsed = now.saturating_sub(since);
+            elapsed >= 0 && (elapsed as u128) < limit.as_millis()
+        };
+        within(self.last_seen, timeout) && within(self.verified, Self::MAX_AGE)
     }
 }
 
@@ -3359,16 +3369,27 @@ mod tests {
 
     #[test]
     fn test_tfa_grace_validity() {
-        let timeout = std::time::Duration::from_secs(600);
-        let grace = TfaGrace {
-            time: 1_000_000,
+        const MINUTE: i64 = 60 * 1000;
+        const HOUR: i64 = 60 * MINUTE;
+        let timeout = std::time::Duration::from_secs(30 * 60);
+        let start = 1000 * HOUR;
+        let grace = |last_seen: i64| TfaGrace {
+            verified: start,
+            last_seen,
             ..Default::default()
         };
-        assert!(grace.is_valid(1_000_000, timeout));
-        assert!(grace.is_valid(1_599_999, timeout));
-        assert!(!grace.is_valid(1_600_000, timeout));
-        assert!(!grace.is_valid(999_999, timeout));
-        assert!(!grace.is_valid(1_000_000, std::time::Duration::ZERO));
+        // Counts from the last time connected, not from the code.
+        assert!(grace(start).is_valid(start, timeout));
+        assert!(grace(start).is_valid(start + 30 * MINUTE - 1, timeout));
+        assert!(!grace(start).is_valid(start + 30 * MINUTE, timeout));
+        assert!(grace(start + 3 * HOUR).is_valid(start + 3 * HOUR + 29 * MINUTE, timeout));
+        // But never past the hard limit since the code, even while connected.
+        let last_seen = start + 4 * HOUR - 1;
+        assert!(grace(last_seen).is_valid(last_seen, timeout));
+        assert!(!grace(last_seen).is_valid(start + 4 * HOUR, timeout));
+        // Clock set back, and grace period disabled.
+        assert!(!grace(start).is_valid(start - 1, timeout));
+        assert!(!grace(start).is_valid(start, std::time::Duration::ZERO));
     }
 
     #[test]
