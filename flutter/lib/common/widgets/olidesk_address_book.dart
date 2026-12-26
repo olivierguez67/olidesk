@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
+import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../olidesk_ab_names.dart';
 import '../../utils/http_service.dart' as http_svc;
@@ -1168,6 +1169,9 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
   // ---------------------------------------------------------------------------
 
   void _showContextMenu(BuildContext context, _AbClient client) {
+    // Same per-peer option as the toggle on the Recent connections cards.
+    final peerId = _normalizeId(client.olideskId);
+    final alwaysRelay = isPeerAlwaysRelaySync(peerId);
     showMenu<String>(
       context: context,
       position: _menuPos,
@@ -1177,6 +1181,13 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
           value: 'connect',
           child: _menuItem(Icons.play_circle_outline, translate('Connect')),
         ),
+        if (peerId.isNotEmpty)
+          PopupMenuItem(
+            value: 'relay',
+            child: _menuItem(
+                alwaysRelay ? Icons.check_box : Icons.check_box_outline_blank,
+                translate('Always connect via relay')),
+          ),
         PopupMenuItem(
           value: 'edit',
           child: _menuItem(Icons.edit_outlined, translate('Edit')),
@@ -1197,11 +1208,18 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
         ),
       ],
       elevation: 6,
-    ).then((action) {
+    ).then((action) async {
       if (!mounted || action == null) return;
       switch (action) {
         case 'connect':
           _connect(context, client);
+          break;
+        case 'relay':
+          await bind.mainSetPeerOption(
+              id: peerId,
+              key: kOptionForceAlwaysRelay,
+              value: bool2option(kOptionForceAlwaysRelay, !alwaysRelay));
+          showToast(translate('Successful'));
           break;
         case 'edit':
           _showEditClientDialog(context, client);

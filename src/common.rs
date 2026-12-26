@@ -2139,6 +2139,10 @@ fn init_olidesk_defaults() {
         defaults
             .entry("approve-mode".to_owned())
             .or_insert("password".to_owned());
+        // Unticking the setting saves an explicit "N", which wins over this default.
+        defaults
+            .entry("force-always-relay".to_owned())
+            .or_insert("Y".to_owned());
     }
 }
 

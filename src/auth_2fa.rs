@@ -202,6 +202,7 @@ fn enrolled_before(issued_ts: i64) -> bool {
 fn clear_2fa() {
     Config::set_option("2fa".to_owned(), "".to_owned());
     Config::clear_trusted_devices();
+    Config::set_tfa_grace(&[]);
 }
 
 async fn check_reset() -> ResultType<Option<PendingAck>> {
