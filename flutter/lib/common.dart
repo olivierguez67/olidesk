@@ -1641,6 +1641,15 @@ bool mainGetPeerBoolOptionSync(String id, String key) {
   return option2bool(key, bind.mainGetPeerOptionSync(id: id, key: key));
 }
 
+// The peer's own setting, on or off, wins over the global one.
+// rust: libs/hbb_common/src/config.rs -> PeerConfig::is_always_relay()
+bool isPeerAlwaysRelaySync(String id) {
+  final v = bind.mainGetPeerOptionSync(id: id, key: kOptionForceAlwaysRelay);
+  return v.isEmpty
+      ? mainGetBoolOptionSync(kOptionForceAlwaysRelay)
+      : option2bool(kOptionForceAlwaysRelay, v);
+}
+
 // Don't use `option2bool()` and `bool2option()` to convert the session option.
 // Use `sessionGetToggleOption()` and `sessionToggleOption()` instead.
 // Because all session options use `Y` and `<Empty>` as values.
