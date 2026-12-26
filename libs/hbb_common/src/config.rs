@@ -1938,7 +1938,7 @@ impl PeerConfig {
             .iter()
             .map(|(id, t, p)| {
                 let c = PeerConfig::load(&id);
-                if c.info.platform.is_empty() {
+                if c.is_disposable() {
                     fs::remove_file(p).ok();
                 }
                 (id.clone(), t.clone(), c)
@@ -1946,6 +1946,21 @@ impl PeerConfig {
             .filter(|p| !p.2.info.platform.is_empty())
             .collect();
         (peers, to)
+    }
+
+    // Never connected to. "Always connect via relay" can be set in the address
+    // book before the first connection, so keep the file in that case.
+    fn is_disposable(&self) -> bool {
+        self.info.platform.is_empty() && !self.options.contains_key("force-always-relay")
+    }
+
+    // The peer's own setting, on or off, wins over the global one.
+    // flutter: flutter/lib/common.dart -> isPeerAlwaysRelaySync()
+    pub fn is_always_relay(&self) -> bool {
+        match self.options.get("force-always-relay") {
+            Some(v) if !v.is_empty() => option2bool("force-always-relay", v),
+            _ => Config::get_bool_option("force-always-relay"),
+        }
     }
 
     pub fn exists(id: &str) -> bool {
@@ -3914,6 +3929,44 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn test_peer_config_disposable() {
+        let mut c = PeerConfig::default();
+        assert!(c.is_disposable());
+        c.options
+            .insert("force-always-relay".to_owned(), "N".to_owned());
+        assert!(!c.is_disposable());
+        c.options
+            .insert("force-always-relay".to_owned(), "Y".to_owned());
+        assert!(!c.is_disposable());
+        c.options.clear();
+        c.info.platform = "Windows".to_owned();
+        assert!(!c.is_disposable());
+    }
+
+    #[test]
+    fn test_peer_always_relay_overrides_global() {
+        let key = "force-always-relay";
+        let original = OVERWRITE_SETTINGS.read().unwrap().get(key).cloned();
+        for global in ["Y", "N"] {
+            OVERWRITE_SETTINGS
+                .write()
+                .unwrap()
+                .insert(key.to_owned(), global.to_owned());
+            let mut c = PeerConfig::default();
+            assert_eq!(c.is_always_relay(), global == "Y");
+            c.options.insert(key.to_owned(), "Y".to_owned());
+            assert!(c.is_always_relay());
+            c.options.insert(key.to_owned(), "N".to_owned());
+            assert!(!c.is_always_relay());
+        }
+        let mut settings = OVERWRITE_SETTINGS.write().unwrap();
+        settings.remove(key);
+        if let Some(v) = original {
+            settings.insert(key.to_owned(), v);
+        }
     }
 
     #[test]
