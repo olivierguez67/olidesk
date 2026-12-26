@@ -1896,9 +1896,9 @@ impl LoginConfigHandler {
         self.session_id = sid;
         self.supported_encoding = Default::default();
         self.restarting_remote_device = false;
-        self.force_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                // Per-peer "force-always-relay" (above) is unset for most peers --
+        self.force_relay = self.config.is_always_relay()
+                // Per-peer "force-always-relay" wins when set, on or off, but it
+                // is unset for most peers --
                 // nothing in this codebase exposed a UI to set it before this.
                 // This global default (Settings > General > "Always connect via
                 // relay", on unless unticked) is what most NAT'd-fleet users
@@ -1909,7 +1909,6 @@ impl LoginConfigHandler {
                 // Network-section toggle in this app (allow-websocket,
                 // allow-insecure-tls-fallback, ...), so it's consistent with
                 // them for sync/admin-lock purposes.
-                || config::option2bool("force-always-relay", &Config::get_option("force-always-relay"))
                 || force_relay
                 || use_ws()
                 || Config::is_proxy();
@@ -2640,8 +2639,12 @@ impl LoginConfigHandler {
             }
         }
         // Not when it only follows the global setting: saving it here would keep this peer on
-        // relay after the global setting is turned off.
-        if self.force_relay && !Config::get_bool_option("force-always-relay") {
+        // relay after the global setting is turned off. Nor over the peer's own setting, e.g.
+        // when "/r" is used once on a peer that has it off.
+        if self.force_relay
+            && !config.options.contains_key("force-always-relay")
+            && !Config::get_bool_option("force-always-relay")
+        {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
