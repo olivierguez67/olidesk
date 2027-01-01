@@ -43,6 +43,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../common/widgets/olidesk_address_book.dart' show reportOlideskMac;
 import 'input_model.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -1282,6 +1283,10 @@ class FfiModel with ChangeNotifier {
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
+
+    if (!kOlideskClientBuild && !isCache) {
+      reportOlideskMac(peerId, evt['platform_additions']);
+    }
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.

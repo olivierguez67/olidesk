@@ -168,6 +168,7 @@ Future<OlideskRegisterResult> registerOlideskDevice({
     'hostname': hostname,
     'os': os,
     if (group != null && group.isNotEmpty) 'group': group,
+    ...await _primaryMac(),
   });
   final http.Response resp;
   try {
@@ -196,6 +197,18 @@ Future<OlideskRegisterResult> registerOlideskDevice({
     } catch (_) {}
   }
   return OlideskRegisterResult(ok, resp.statusCode, message);
+}
+
+/// This machine's `mac_address` and `mac_is_wifi` (see src/primary_mac.rs),
+/// or empty if it has none to report -- never a reason not to register.
+Future<Map<String, dynamic>> _primaryMac() async {
+  try {
+    return jsonDecode(await bind.mainGetCommon(key: 'primary-mac'))
+        as Map<String, dynamic>;
+  } catch (e) {
+    await logOlideskDeploy('could not read the MAC address: $e');
+    return {};
+  }
 }
 
 /// GETs /api/deploy/groups with [code] as the bearer credential. Returns

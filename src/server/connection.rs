@@ -1800,6 +1800,8 @@ impl Connection {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
+            // For the address book of the connecting side.
+            platform_additions.extend(crate::primary_mac::to_json());
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]

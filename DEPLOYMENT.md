@@ -17,7 +17,7 @@ registered, the client either (a) reads an enrollment code out of
 (b) if there's no such file (or it's missing a code), shows a **"Register
 this device"** dialog asking for the code, a device name, and a group. In
 both cases it waits for its RustDesk ID, then calls the address-book API's
-`/api/clients/register` endpoint with that ID, hostname, OS, and group,
+`/api/clients/register` endpoint with that ID, hostname, OS, MAC address, and group,
 authenticated by the enrollment code. Once registration succeeds it
 remembers that (so it won't repeat on later launches) and deletes the JSON
 file if there was one. See `flutter/lib/common/olidesk_deploy.dart` (silent
@@ -115,6 +115,31 @@ typically covers a whole deployment batch (a site, a customer).
   populate its group dropdown once a code validates) also accepts an
   enrollment code, and only that — it 401s an admin device token, and
   returns nothing but top-level group names.
+
+## MAC addresses
+
+Each address book entry has a MAC address, meant for Wake-on-LAN. It is
+filled in from three places:
+
+- **Registration**: the client sends its MAC along with its hostname.
+- **Connecting**: every time an admin device connects to a machine, the
+  machine reports its MAC and the admin device passes it on to
+  `/api/clients/report-mac`. This fills in machines deployed earlier, once
+  they run a version that reports it (Windows and Linux only), and follows
+  hardware changes. Connections by IP address don't match an entry, and
+  port forwarding doesn't report.
+- **By hand**, in the Edit dialog.
+
+The machine reports its physical Ethernet adapter that has a link; built-in
+adapters win over USB ones. Virtual, VPN, Bluetooth and mobile adapters are
+ignored. With no wired link it reports a connected Wi-Fi adapter, shown as
+"(Wi-Fi)" because Wake-on-LAN rarely works over it. A Wi-Fi MAC never
+replaces a wired or hand-entered one, but a wired MAC the machine reports
+replaces whatever is stored. See `src/primary_mac.rs` for the selection.
+
+Existing databases get the new columns when the API starts. Update the
+server (`docker compose up -d --build`) before the apps: an older server
+ignores the MAC.
 
 ## 2FA reset
 

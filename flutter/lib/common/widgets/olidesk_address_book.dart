@@ -38,18 +38,22 @@ const _kLegacyApiUrls = [
 const _kCbQueryOnlines = 'callback_query_onlines';
 const _kOnlineHandlerName = 'olidesk-address-book';
 
+String _effectiveApiUrl() {
+  final stored = bind.mainGetLocalOption(key: _kApiUrlKey);
+  return stored.isEmpty || _kLegacyApiUrls.contains(stored)
+      ? _kDefaultApiUrl
+      : stored;
+}
+
 /// Fetches the full client list just for its names (see olidesk_ab_names.dart),
 /// so Recent connections etc. show address-book names without the address
 /// book tab having been opened. Best effort: a failure keeps the cached names.
 Future<void> refreshOlideskAbNames() async {
   final token = bind.mainGetLocalOption(key: _kTokenKey);
   if (token.isEmpty) return;
-  final stored = bind.mainGetLocalOption(key: _kApiUrlKey);
-  final apiUrl = stored.isEmpty || _kLegacyApiUrls.contains(stored)
-      ? _kDefaultApiUrl
-      : stored;
   try {
-    final resp = await http_svc.get(Uri.parse('$apiUrl/api/clients'), headers: {
+    final resp = await http_svc
+        .get(Uri.parse('${_effectiveApiUrl()}/api/clients'), headers: {
       'Authorization': 'Bearer $token'
     }).timeout(const Duration(seconds: 10));
     if (resp.statusCode != 200) return;
@@ -62,6 +66,57 @@ Future<void> refreshOlideskAbNames() async {
     debugPrint('refreshOlideskAbNames failed: $e');
   }
 }
+
+/// Passes on the MAC a machine reported when we connected to it (see
+/// src/primary_mac.rs), for its address book entry. [platformAdditions] is
+/// the raw JSON from its peer info; versions that don't report a MAC just
+/// lack the keys. The server decides whether the entry changes -- see
+/// report_client_mac in olidesk-api/app.py. Best effort.
+Future<void> reportOlideskMac(String peerId, dynamic platformAdditions) async {
+  final token = bind.mainGetLocalOption(key: _kTokenKey);
+  if (token.isEmpty ||
+      platformAdditions is! String ||
+      platformAdditions.isEmpty) {
+    return;
+  }
+  try {
+    final additions = jsonDecode(platformAdditions) as Map<String, dynamic>;
+    final mac = additions['mac_address'];
+    if (mac is! String || mac.isEmpty) return;
+    final resp = await http_svc
+        .post(Uri.parse('${_effectiveApiUrl()}/api/clients/report-mac'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              // "<id>/r" is an ID to be reached via relay.
+              'olidesk_id': peerId.replaceFirst(RegExp(r'[/\\]r$'), ''),
+              'mac_address': mac,
+              'mac_is_wifi': additions['mac_is_wifi'] == true,
+            }))
+        .timeout(const Duration(seconds: 10));
+    if (resp.statusCode != 200) {
+      debugPrint('reportOlideskMac failed: HTTP ${resp.statusCode}');
+    }
+  } catch (e) {
+    debugPrint('reportOlideskMac failed: $e');
+  }
+}
+
+/// [input] as "AA:BB:CC:DD:EE:FF", or null if it isn't a MAC address. Same
+/// rules as _normalize_mac in olidesk-api/app.py.
+String? _normalizeMac(String input) {
+  final digits = input.replaceAll(RegExp(r'[\s:.\-]'), '').toUpperCase();
+  if (!RegExp(r'^[0-9A-F]{12}$').hasMatch(digits) ||
+      digits == '0' * 12 ||
+      int.parse(digits.substring(0, 2), radix: 16).isOdd) {
+    return null;
+  }
+  return [for (var i = 0; i < 12; i += 2) digits.substring(i, i + 2)].join(':');
+}
+
+const _kWifiMacTip = 'Wi-Fi adapter: Wake-on-LAN is unlikely to work';
 
 // ---------------------------------------------------------------------------
 // Data models
@@ -100,6 +155,8 @@ class _AbClient {
   final String? platform;
   final String? notes;
   final String? lastSeen;
+  final String macAddress;
+  final bool macIsWifi;
 
   _AbClient.fromJson(Map<String, dynamic> j)
       : id = j['id'] as int,
@@ -110,7 +167,9 @@ class _AbClient {
         hostname = j['hostname'] as String?,
         platform = j['platform'] as String?,
         notes = j['notes'] as String?,
-        lastSeen = j['last_seen'] as String?;
+        lastSeen = j['last_seen'] as String?,
+        macAddress = j['mac_address'] as String? ?? '',
+        macIsWifi = j['mac_is_wifi'] == 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,7 +1161,9 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
               ],
             ),
           ),
-          subtitle: Row(
+          // Wraps onto a second line on phones.
+          subtitle: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
                 client.olideskId,
@@ -1112,18 +1173,32 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
                   fontFamily: 'monospace',
                 ),
               ),
-              if (client.hostname != null && client.hostname!.isNotEmpty) ...[
-                Flexible(
-                  child: Text(
-                    '  ·  ${client.hostname}',
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).hintColor,
-                    ),
+              if (client.macAddress.isNotEmpty)
+                Text(
+                  '  ·  ${client.macAddress}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).hintColor,
+                    fontFamily: 'monospace',
                   ),
                 ),
-              ],
+              if (client.macAddress.isNotEmpty && client.macIsWifi)
+                const Tooltip(
+                  message: _kWifiMacTip,
+                  child: Text(
+                    ' (Wi-Fi)',
+                    style: TextStyle(fontSize: 12, color: Colors.orange),
+                  ),
+                ),
+              if (client.hostname != null && client.hostname!.isNotEmpty)
+                Text(
+                  '  ·  ${client.hostname}',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).hintColor,
+                  ),
+                ),
             ],
           ),
           trailing: IconButton(
@@ -1771,6 +1846,8 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
     final idCtrl = TextEditingController(text: client.olideskId);
     final nameCtrl = TextEditingController(text: client.name);
     final hostnameCtrl = TextEditingController(text: client.hostname ?? '');
+    final macCtrl = TextEditingController(text: client.macAddress);
+    String? macError;
     final notesCtrl = TextEditingController(text: client.notes ?? '');
     String? platform = client.platform;
     int? groupId = client.groupId;
@@ -1837,6 +1914,18 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
                     ),
                   ),
                   const SizedBox(height: 10),
+                  TextField(
+                    controller: macCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'MAC address',
+                      hintText: 'AA:BB:CC:DD:EE:FF',
+                      helperText: client.macIsWifi ? _kWifiMacTip : null,
+                      errorText: macError,
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
                   DropdownButtonFormField<String?>(
                     value: platform,
                     isExpanded: true,
@@ -1878,6 +1967,12 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
                 final name = nameCtrl.text.trim();
                 final olideskId = _normalizeId(idCtrl.text);
                 if (name.isEmpty || olideskId.isEmpty) return;
+                final macText = macCtrl.text.trim();
+                final mac = _normalizeMac(macText);
+                if (macText.isNotEmpty && mac == null) {
+                  setDlg(() => macError = 'Not a valid MAC address');
+                  return;
+                }
                 Navigator.pop(ctx);
                 try {
                   await _apiUpdateClient(client.id, {
@@ -1890,6 +1985,8 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
                     'notes': notesCtrl.text.trim().isEmpty
                         ? null
                         : notesCtrl.text.trim(),
+                    // Only when edited: saving it marks it as not Wi-Fi.
+                    if ((mac ?? '') != client.macAddress) 'mac_address': mac,
                   });
                   // The group has its own endpoint, so only call it when the
                   // selection actually changed.
