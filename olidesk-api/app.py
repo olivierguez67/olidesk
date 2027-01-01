@@ -105,7 +105,9 @@ CREATE TABLE IF NOT EXISTS clients (
     platform   TEXT,
     notes      TEXT,
     last_seen  TEXT,
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    mac_address TEXT,
+    mac_is_wifi INTEGER NOT NULL DEFAULT 0
 );
 
 -- Per-device admin credentials, replacing the single shared admin token.
@@ -175,10 +177,28 @@ CREATE TABLE IF NOT EXISTS tfa_resets (
 """
 
 
+# Columns added to clients after its first release: CREATE TABLE IF NOT EXISTS
+# leaves an existing table as it is.
+_CLIENT_COLUMNS = {
+    "mac_address": "TEXT",
+    "mac_is_wifi": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     db = sqlite3.connect(DB_PATH)
     db.executescript(_SCHEMA)
+    existing = {row[1] for row in db.execute("PRAGMA table_info(clients)")}
+    for column, definition in _CLIENT_COLUMNS.items():
+        if column in existing:
+            continue
+        try:
+            db.execute(f"ALTER TABLE clients ADD COLUMN {column} {definition}")
+        except sqlite3.OperationalError as e:
+            # Another gunicorn worker starting at the same time added it first.
+            if "duplicate column" not in str(e):
+                raise
     db.commit()
     db.close()
     log.info("Database ready: %s", DB_PATH)
@@ -507,10 +527,43 @@ def delete_group(group_id):
 
 _CLIENT_SELECT = """
     SELECT c.id, c.olidesk_id, c.name, c.group_id, g.name AS group_name,
-           c.hostname, c.platform, c.notes, c.last_seen, c.sort_order
+           c.hostname, c.platform, c.notes, c.last_seen, c.sort_order,
+           c.mac_address, c.mac_is_wifi
     FROM clients c
     LEFT JOIN groups g ON c.group_id = g.id
 """
+
+
+def _normalize_mac(raw):
+    """"aa-bb-cc-dd-ee-ff", "AABB.CCDD.EEFF" etc. as "AA:BB:CC:DD:EE:FF", or
+    None if it isn't a MAC address a single adapter can have."""
+    if not isinstance(raw, str):
+        return None
+    digits = re.sub(r"[\s:.\-]", "", raw).upper()
+    if not re.fullmatch(r"[0-9A-F]{12}", digits) or digits == "0" * 12:
+        return None
+    if int(digits[:2], 16) & 1:  # multicast/broadcast
+        return None
+    return ":".join(digits[i:i + 2] for i in range(0, 12, 2))
+
+
+def _reported_mac_fields(client, data) -> dict:
+    """The columns to change on client (a row, or None for a new one) after
+    its machine reported the MAC in data. Empty if nothing should change.
+
+    A Wi-Fi MAC never replaces a wired one: a laptop away from its cable
+    still has the same hardware, and the wired MAC is the one Wake-on-LAN
+    needs. A MAC typed in by hand counts as wired."""
+    mac = _normalize_mac(data.get("mac_address"))
+    if not mac:
+        return {}
+    is_wifi = int(data.get("mac_is_wifi") is True)
+    if client is not None and client["mac_address"]:
+        if is_wifi and not client["mac_is_wifi"]:
+            return {}
+        if (mac, is_wifi) == (client["mac_address"], client["mac_is_wifi"]):
+            return {}
+    return {"mac_address": mac, "mac_is_wifi": is_wifi}
 
 
 @app.route("/api/clients", methods=["GET"])
@@ -546,6 +599,10 @@ def create_client():
     if not name:
         return jsonify({"error": "name is required"}), 400
 
+    mac = _normalize_mac(data.get("mac_address"))
+    if data.get("mac_address") and not mac:
+        return jsonify({"error": "mac_address is not a valid MAC address"}), 400
+
     group_id = data.get("group_id")
     db = get_db()
     if group_id is not None:
@@ -555,12 +612,13 @@ def create_client():
     last_seen = data.get("last_seen") or datetime.now(timezone.utc).isoformat()
     cur = db.execute(
         """INSERT INTO clients
-               (olidesk_id, name, group_id, hostname, platform, notes, last_seen, sort_order)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (olidesk_id, name, group_id, hostname, platform, notes, last_seen, sort_order,
+                mac_address)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             olidesk_id, name, group_id,
             data.get("hostname"), data.get("platform"), data.get("notes"),
-            last_seen, int(data.get("sort_order", 0)),
+            last_seen, int(data.get("sort_order", 0)), mac,
         ),
     )
     db.commit()
@@ -581,6 +639,13 @@ def update_client(client_id):
     for key in ("olidesk_id", "name", "hostname", "platform", "notes", "last_seen"):
         if key in data:
             fields[key] = data[key]
+
+    if "mac_address" in data:
+        mac = _normalize_mac(data["mac_address"])
+        if data["mac_address"] and not mac:
+            return jsonify({"error": "mac_address is not a valid MAC address"}), 400
+        fields["mac_address"] = mac
+        fields["mac_is_wifi"] = 0
 
     if "group_id" in data:
         group_id = data["group_id"]
@@ -635,6 +700,40 @@ def move_client(client_id):
     return jsonify(dict(row))
 
 
+@app.route("/api/clients/report-mac", methods=["POST"])
+@require_device_auth
+def report_client_mac():
+    """Sent by an admin device each time it connects to a machine, with the
+    MAC that machine reported (reportOlideskMac in
+    flutter/lib/common/widgets/olidesk_address_book.dart). Connecting to a
+    machine that isn't in the address book is normal, so not an error."""
+    data = request.get_json(silent=True) or {}
+    olidesk_id = re.sub(r"\s", "", str(data.get("olidesk_id") or ""))
+    if not olidesk_id:
+        return jsonify({"error": "olidesk_id is required"}), 400
+    if not _normalize_mac(data.get("mac_address")):
+        return jsonify({"error": "mac_address is not a valid MAC address"}), 400
+
+    db = get_db()
+    updated = 0
+    for client in db.execute(
+        "SELECT id, mac_address, mac_is_wifi FROM clients WHERE replace(olidesk_id, ' ', '') = ?",
+        (olidesk_id,),
+    ).fetchall():
+        fields = _reported_mac_fields(client, data)
+        if not fields:
+            continue
+        db.execute(
+            "UPDATE clients SET mac_address = ?, mac_is_wifi = ? WHERE id = ?",
+            (fields["mac_address"], fields["mac_is_wifi"], client["id"]),
+        )
+        updated += 1
+        log.info("client MAC updated: olidesk_id=%s old=%s new=%s wifi=%s",
+                 olidesk_id, client["mac_address"], fields["mac_address"], fields["mac_is_wifi"])
+    db.commit()
+    return jsonify({"updated": updated})
+
+
 @app.route("/api/clients/register", methods=["POST"])
 @require_enroll_auth
 def register_client():
@@ -675,7 +774,7 @@ def register_client():
     now = datetime.now(timezone.utc).isoformat()
 
     existing = db.execute(
-        "SELECT id FROM clients WHERE olidesk_id = ?", (olidesk_id,)
+        "SELECT id, mac_address, mac_is_wifi FROM clients WHERE olidesk_id = ?", (olidesk_id,)
     ).fetchone()
 
     # No exact olidesk_id match: a machine whose settings (including its
@@ -688,7 +787,8 @@ def register_client():
     matched_by_hostname = False
     if not existing and hostname:
         existing = db.execute(
-            "SELECT id FROM clients WHERE hostname IS NOT NULL AND lower(hostname) = lower(?) "
+            "SELECT id, mac_address, mac_is_wifi FROM clients "
+            "WHERE hostname IS NOT NULL AND lower(hostname) = lower(?) "
             "ORDER BY last_seen DESC LIMIT 1",
             (hostname,),
         ).fetchone()
@@ -710,6 +810,7 @@ def register_client():
             fields["platform"] = platform
         if group_id is not None:
             fields["group_id"] = group_id
+        fields.update(_reported_mac_fields(existing, data))
         set_clause = ", ".join(f"{k} = ?" for k in fields)
         db.execute(
             f"UPDATE clients SET {set_clause} WHERE id = ?",
@@ -718,11 +819,14 @@ def register_client():
         db.commit()
         status = 200
     else:
+        mac_fields = _reported_mac_fields(None, data)
         cur = db.execute(
             """INSERT INTO clients
-                   (olidesk_id, name, group_id, hostname, platform, notes, last_seen, sort_order)
-               VALUES (?, ?, ?, ?, ?, NULL, ?, 0)""",
-            (olidesk_id, hostname or olidesk_id, group_id, hostname, platform, now),
+                   (olidesk_id, name, group_id, hostname, platform, notes, last_seen, sort_order,
+                    mac_address, mac_is_wifi)
+               VALUES (?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)""",
+            (olidesk_id, hostname or olidesk_id, group_id, hostname, platform, now,
+             mac_fields.get("mac_address"), mac_fields.get("mac_is_wifi", 0)),
         )
         db.commit()
         client_id = cur.lastrowid
