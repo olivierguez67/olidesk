@@ -2829,6 +2829,22 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_local_permanent_password_set().to_string();
     } else if key == "primary-mac" {
         return serde_json::to_string(&crate::primary_mac::to_json()).unwrap_or_default();
+    } else if key == "session-log-unsent" {
+        return crate::session_log::unsent();
+    } else if key == "recent-peers" {
+        // For the list shared through olidesk-api, so nothing else from the peer configs.
+        let peers: Vec<_> = PeerConfig::peers(None)
+            .into_iter()
+            .map(|(id, time, p)| {
+                let alias = p.options.get("alias").filter(|a| !a.is_empty());
+                serde_json::json!({
+                    "id": id,
+                    "name": alias.unwrap_or(&p.info.hostname),
+                    "seconds_ago": time.elapsed().unwrap_or_default().as_secs(),
+                })
+            })
+            .collect();
+        return serde_json::to_string(&peers).unwrap_or_default();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");
@@ -2926,6 +2942,10 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "session-log-sent" {
+        crate::session_log::mark_sent(&_value);
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

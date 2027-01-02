@@ -14,6 +14,7 @@ import 'package:visibility_detector/visibility_detector.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../common.dart';
+import '../olidesk_recents.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import 'peer_card.dart';
@@ -103,6 +104,7 @@ class _PeersViewState extends State<_PeersView>
   var _lastWindowRestoreTime = DateTime.now();
   var _queryCount = 0;
   var _exit = false;
+  DateTime? _lastSyncTime;
   bool _isActive = true;
 
   final _scrollController = ScrollController();
@@ -116,6 +118,7 @@ class _PeersViewState extends State<_PeersView>
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
     super.initState();
+    _syncRecents();
   }
 
   @override
@@ -126,10 +129,25 @@ class _PeersViewState extends State<_PeersView>
     super.dispose();
   }
 
+  // Connections made on other admin devices.
+  void _syncRecents() {
+    if (kOlideskClientBuild || widget.peers.loadEvent != LoadEvent.recent) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastSyncTime != null &&
+        now.difference(_lastSyncTime!) < const Duration(seconds: 10)) {
+      return;
+    }
+    _lastSyncTime = now;
+    syncOlideskRecents();
+  }
+
   @override
   void onWindowFocus() {
     _queryCount = 0;
     _isActive = true;
+    _syncRecents();
   }
 
   @override
@@ -172,6 +190,7 @@ class _PeersViewState extends State<_PeersView>
     if (state == AppLifecycleState.resumed) {
       _isActive = true;
       _queryCount = 0;
+      _syncRecents();
     } else if (state == AppLifecycleState.inactive) {
       _isActive = false;
     }

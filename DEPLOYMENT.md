@@ -141,6 +141,62 @@ Existing databases get the new columns when the API starts. Update the
 server (`docker compose up -d --build`) before the apps: an older server
 ignores the MAC.
 
+## Recent connections
+
+Recent connections is one list shared by all admin devices, newest first. An
+admin device reports each connection it makes, and fetches the list when the
+tab opens, when the app gets focus and after connecting. The first time, it
+adds its own existing history. Deleting an entry removes it on every device.
+
+Each entry shows which admin device made the last connection, and when.
+
+Only the Olidesk ID, name and time are sent. Saved passwords and per-machine
+settings stay on each device, so connecting to a machine for the first time
+from a device asks for its password. Offline, a device shows the last list it
+fetched and reports its own connections later.
+
+Update the server before the apps: with an older server, each device keeps
+its own list as before.
+
+## Session log
+
+Every session made from an admin device is logged on the server: machine,
+group, admin device, type, start, end and connected time. Address book tab →
+settings → **Session log** shows it by month and group, and exports CSV.
+
+- Connected time leaves out dropped connections and time the admin device was
+  asleep. A reconnect from the same window continues the same session.
+- Two windows to one machine (e.g. remote control and file transfer) are two
+  sessions, so their times overlap.
+- For port forwards and RDP, it is the time something was connected through
+  the tunnel.
+- After a crash, up to the last minute is missing. Offline sessions are sent
+  later.
+- Names and groups are those at the time of the session.
+- The log is the admin app's own account of its sessions, not proof of access.
+
+Nothing is ever deleted from it: at 50 sessions a day it grows by about
+5 MB a year.
+
+## Backup and moving the server
+
+The address book, recent connections, session log, admin devices, enrollment
+codes and 2FA resets are all in `olidesk-api/data/address_book.sqlite`.
+Stop the API first, because recent changes can still be in the
+`address_book.sqlite-wal` file next to it, and copy the whole folder:
+
+```
+cd olidesk-api
+docker compose stop
+sudo cp -a data config.json /path/to/backup/
+docker compose start
+```
+
+`config.json` isn't in git either and holds the 2FA reset signing key. Back up
+`alerts.json` too if you use alerts. On the new server, put them back in
+`olidesk-api/` before the first `docker compose up -d --build`. The container's
+user must be able to write to `data`.
+
 ## 2FA reset
 
 Right-click a device in the address book → **Reset 2FA**. Only a registered

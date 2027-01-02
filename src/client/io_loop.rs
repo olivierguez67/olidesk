@@ -78,6 +78,8 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    #[cfg(feature = "flutter")]
+    session_log: Option<crate::session_log::Connection>,
 }
 
 #[derive(Default)]
@@ -127,6 +129,8 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            #[cfg(feature = "flutter")]
+            session_log: None,
         }
     }
 
@@ -319,6 +323,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                #[cfg(feature = "flutter")]
+                self.session_log.take();
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
@@ -1360,6 +1366,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                 return false;
                             }
+                        }
+                        #[cfg(feature = "flutter")]
+                        if self.session_log.is_none() {
+                            self.session_log =
+                                crate::session_log::Connection::new(&self.handler.lc);
                         }
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]

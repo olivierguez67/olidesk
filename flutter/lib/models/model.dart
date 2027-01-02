@@ -43,6 +43,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../common/olidesk_recents.dart';
 import '../common/widgets/olidesk_address_book.dart' show reportOlideskMac;
 import 'input_model.dart';
 import 'platform_model.dart';
@@ -1286,6 +1287,7 @@ class FfiModel with ChangeNotifier {
 
     if (!kOlideskClientBuild && !isCache) {
       reportOlideskMac(peerId, evt['platform_additions']);
+      recordOlideskConnection(peerId, evt['hostname'] ?? '');
     }
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
@@ -3660,7 +3662,8 @@ class FFI {
     recentPeersModel = Peers(
         name: PeersModelName.recent,
         loadEvent: LoadEvent.recent,
-        getInitPeers: null);
+        getInitPeers: null,
+        adjustPeers: kOlideskClientBuild ? null : applyOlideskRecents);
     favoritePeersModel = Peers(
         name: PeersModelName.favorite,
         loadEvent: LoadEvent.favorite,

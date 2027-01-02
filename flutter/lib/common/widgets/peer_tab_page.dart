@@ -2,6 +2,8 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/olidesk_recents.dart';
+import 'package:flutter_hbb/common/olidesk_session_log.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/olidesk_address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
@@ -81,7 +83,10 @@ class _PeerTabPageState extends State<PeerTabPage>
   _PeerTabPageState() {
     _loadLocalOptions();
     // Dead-code eliminated from the client build, like the address book tab.
-    if (!kOlideskClientBuild) refreshOlideskAbNames();
+    if (!kOlideskClientBuild) {
+      refreshOlideskAbNames();
+      startOlideskSessionLog();
+    }
   }
 
   void _loadLocalOptions() {
@@ -402,10 +407,15 @@ class _PeerTabPageState extends State<PeerTabPage>
         onTap: () {
           onSubmit() async {
             final peers = model.selectedPeers;
+            var removed = true;
             switch (model.currentTab) {
               case 0:
                 for (var p in peers) {
                   await bind.mainRemovePeer(id: p.id);
+                }
+                if (!kOlideskClientBuild) {
+                  removed =
+                      await removeOlideskRecents([for (var p in peers) p.id]);
                 }
                 bind.mainLoadRecentPeers();
                 break;
@@ -430,7 +440,11 @@ class _PeerTabPageState extends State<PeerTabPage>
                 break;
             }
             gFFI.peerTabModel.setMultiSelectionMode(false);
-            if (model.currentTab != 3) showToast(translate('Successful'));
+            if (!removed) {
+              showToast(kOlideskNotRemovedTip);
+            } else if (model.currentTab != 3) {
+              showToast(translate('Successful'));
+            }
           }
 
           deleteConfirmDialog(onSubmit, translate('Delete'));
@@ -450,7 +464,8 @@ class _PeerTabPageState extends State<PeerTabPage>
           final peers = model.selectedPeers;
           final favs = (await bind.mainGetFav()).toList();
           for (var p in peers) {
-            if (!favs.contains(p.id)) {
+            // See RecentPeerCard for why only local ones.
+            if (!favs.contains(p.id) && await bind.mainPeerExists(id: p.id)) {
               favs.add(p.id);
             }
           }
