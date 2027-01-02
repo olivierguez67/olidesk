@@ -75,6 +75,9 @@ pub mod privacy_mode;
 
 mod primary_mac;
 
+#[cfg(feature = "flutter")]
+mod session_log;
+
 #[cfg(windows)]
 pub mod virtual_display_manager;
 

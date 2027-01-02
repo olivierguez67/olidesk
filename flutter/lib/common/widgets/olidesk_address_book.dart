@@ -12,6 +12,7 @@ import '../olidesk_ab_names.dart';
 import '../../utils/http_service.dart' as http_svc;
 import 'olidesk_admin_devices.dart' show showOlideskAdminDevicesDialog;
 import 'olidesk_enrollment_codes.dart' show showOlideskEnrollmentCodesDialog;
+import 'olidesk_session_log_dialog.dart' show showOlideskSessionLogDialog;
 import 'peer_card.dart' show getOnline;
 import 'peers_view.dart' show peerSearchText;
 
@@ -43,6 +44,12 @@ String _effectiveApiUrl() {
   return stored.isEmpty || _kLegacyApiUrls.contains(stored)
       ? _kDefaultApiUrl
       : stored;
+}
+
+/// The olidesk-api server and this device's token, or null without a token.
+({String url, String token})? olideskAbApi() {
+  final token = bind.mainGetLocalOption(key: _kTokenKey);
+  return token.isEmpty ? null : (url: _effectiveApiUrl(), token: token);
 }
 
 /// Fetches the full client list just for its names (see olidesk_ab_names.dart),
@@ -1519,6 +1526,22 @@ class _OlideskAddressBookState extends State<OlideskAddressBook> {
                   onPressed: () {
                     Navigator.pop(ctx);
                     showOlideskEnrollmentCodesDialog(context);
+                  },
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.history, size: 16),
+                  label: const Text('Session log'),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    showOlideskSessionLogDialog(context);
                   },
                   style: TextButton.styleFrom(
                     padding: EdgeInsets.zero,

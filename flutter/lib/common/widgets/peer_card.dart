@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../common/olidesk_ab_names.dart';
+import '../../common/olidesk_recents.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
@@ -132,10 +133,18 @@ class _PeerCardState extends State<_PeerCard>
     return peerTabShowNote(widget.tab) && peer.note.isNotEmpty;
   }
 
-  makeChild(bool isPortrait, Peer peer) {
+  String _detailLine(Peer peer) {
     final name = hideUsernameOnCard == true
         ? peer.hostname
         : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final last = widget.tab == PeerTabIndex.recent
+        ? olideskLastConnection(peer.id)
+        : null;
+    return [name, if (last != null) last].where((s) => s.isNotEmpty).join(' · ');
+  }
+
+  makeChild(bool isPortrait, Peer peer) {
+    final name = _detailLine(peer);
     final greyStyle = TextStyle(
         fontSize: 11,
         color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
@@ -278,9 +287,7 @@ class _PeerCardState extends State<_PeerCard>
       BuildContext context, Peer peer, Rx<BoxDecoration?> deco) {
     hideUsernameOnCard ??=
         bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
-    final name = hideUsernameOnCard == true
-        ? peer.hostname
-        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final name = _detailLine(peer);
     final child = Card(
       color: Colors.transparent,
       elevation: 0,
@@ -823,7 +830,13 @@ abstract class BasePeerCard extends StatelessWidget {
           switch (tab) {
             case PeerTabIndex.recent:
               await bind.mainRemovePeer(id: id);
+              final removed =
+                  kOlideskClientBuild || await removeOlideskRecents([id]);
               bind.mainLoadRecentPeers();
+              if (!removed) {
+                showToast(kOlideskNotRemovedTip);
+                return;
+              }
               break;
             case PeerTabIndex.fav:
               final favs = (await bind.mainGetFav()).toList();
@@ -1011,17 +1024,20 @@ class RecentPeerCard extends BasePeerCard {
       menuItems.add(_createShortCutAction(peer.id));
     }
     menuItems.add(MenuEntryDivider());
-    if (isMobile || isDesktop || isWebDesktop) {
+    // Names and favorites need a local peer config, which a peer shared by
+    // another admin device doesn't have until this one connects to it.
+    final isLocal = await bind.mainPeerExists(id: peer.id);
+    if (isLocal && (isMobile || isDesktop || isWebDesktop)) {
       menuItems.add(_renameAction(peer.id));
     }
     if (await bind.mainPeerHasPassword(id: peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
 
-    if (!favs.contains(peer.id)) {
-      menuItems.add(_addFavAction(peer.id));
-    } else {
+    if (favs.contains(peer.id)) {
       menuItems.add(_rmFavAction(peer.id, () async {}));
+    } else if (isLocal) {
+      menuItems.add(_addFavAction(peer.id));
     }
 
     if (gFFI.userModel.userName.isNotEmpty) {

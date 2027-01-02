@@ -178,13 +178,16 @@ class Peers extends ChangeNotifier {
   // And then load all peers later.
   List<String> restPeerIds = List.empty(growable: true);
   final GetInitPeers? getInitPeers;
+  // Applied to the peers of each load event.
+  final List<Peer> Function(List<Peer>)? adjustPeers;
   UpdateEvent event = UpdateEvent.load;
   static const _cbQueryOnlines = 'callback_query_onlines';
 
   Peers(
       {required this.name,
       required this.getInitPeers,
-      required this.loadEvent}) {
+      required this.loadEvent,
+      this.adjustPeers}) {
     peers = getInitPeers?.call() ?? [];
     platformFFI.registerEventHandler(_cbQueryOnlines, name, (evt) async {
       _updateOnlineState(evt);
@@ -249,6 +252,7 @@ class Peers extends ChangeNotifier {
       peers = getInitPeers?.call() ?? [];
     } else {
       peers = _decodePeers(evt['peers']);
+      peers = adjustPeers?.call(peers) ?? peers;
     }
 
     restPeerIds = [];

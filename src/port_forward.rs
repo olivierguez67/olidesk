@@ -73,7 +73,11 @@ pub async fn listen(
                 match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, token, is_rdp).await {
                     Ok(Some(stream)) => {
                         let interface = interface.clone();
+                        #[cfg(feature = "flutter")]
+                        let session_log = crate::session_log::Connection::new(&lc);
                         tokio::spawn(async move {
+                            #[cfg(feature = "flutter")]
+                            let _session_log = session_log;
                             if let Err(err) = run_forward(forward, stream).await {
                                 interface.msgbox("error", "Error", &err.to_string(), "");
                             }

@@ -110,6 +110,35 @@ CREATE TABLE IF NOT EXISTS clients (
     mac_is_wifi INTEGER NOT NULL DEFAULT 0
 );
 
+-- Recent connections, one list shared by all admin devices: when any of them
+-- last connected to each machine.
+CREATE TABLE IF NOT EXISTS recents (
+    olidesk_id   TEXT PRIMARY KEY,
+    name         TEXT,
+    connected_at TEXT NOT NULL,
+    admin_device TEXT    NOT NULL
+);
+
+-- Every session an admin device made, for invoicing. Kept forever, and
+-- there is deliberately no endpoint to delete from it. Names are copied in,
+-- so that renaming or deleting a machine, group or admin device later
+-- doesn't rewrite history. connected_seconds leaves out the time between a
+-- dropped connection and its reconnect; ended_at is the last time known to
+-- be connected, so it moves while a session is open.
+CREATE TABLE IF NOT EXISTS session_log (
+    uuid              TEXT    PRIMARY KEY,
+    olidesk_id        TEXT    NOT NULL,
+    name              TEXT,
+    group_name        TEXT,
+    admin_device_id   INTEGER NOT NULL,
+    admin_device      TEXT    NOT NULL,
+    conn_type         TEXT    NOT NULL,
+    started_at        TEXT    NOT NULL,
+    ended_at          TEXT    NOT NULL,
+    connected_seconds INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_log_started_at ON session_log (started_at);
+
 -- Per-device admin credentials, replacing the single shared admin token.
 -- Only a hash of each token is ever stored; the plaintext is returned once,
 -- at creation time, and never again (see create_admin_device).
@@ -732,6 +761,160 @@ def report_client_mac():
                  olidesk_id, client["mac_address"], fields["mac_address"], fields["mac_is_wifi"])
     db.commit()
     return jsonify({"updated": updated})
+
+
+def _recents(db):
+    # The platform isn't sent by the devices; the address book has it.
+    return [dict(r) for r in db.execute(
+        """SELECT olidesk_id, name, connected_at, admin_device,
+                  (SELECT platform FROM clients c
+                   WHERE replace(c.olidesk_id, ' ', '') = recents.olidesk_id
+                     AND platform IS NOT NULL LIMIT 1) AS platform
+           FROM recents ORDER BY connected_at DESC LIMIT 1000"""
+    ).fetchall()]
+
+
+def _time_ago(now, seconds_ago) -> str:
+    """Devices send ages rather than times because their clocks may disagree.
+    At most ten years, so a broken clock can't overflow it."""
+    seconds_ago = min(max(seconds_ago, 0), 10 * 365 * 86400)
+    return (now - timedelta(seconds=seconds_ago)).isoformat(timespec="milliseconds")
+
+
+@app.route("/api/recents", methods=["POST"])
+@require_device_auth
+def sync_recents():
+    """Adds the connections an admin device made, if any, and returns the
+    shared list (flutter/lib/common/olidesk_recents.dart). Only the fields
+    read here are stored: credentials must never be."""
+    data = request.get_json(silent=True)
+    connections = data.get("connections", []) if isinstance(data, dict) else None
+    if not isinstance(connections, list):
+        return jsonify({"error": "connections must be a list"}), 400
+
+    now = datetime.now(timezone.utc)
+    rows = []
+    for c in connections:
+        olidesk_id = c.get("olidesk_id") if isinstance(c, dict) else None
+        seconds_ago = c.get("seconds_ago") if isinstance(c, dict) else None
+        if not isinstance(olidesk_id, str) or type(seconds_ago) is not int:
+            return jsonify({"error": "olidesk_id and seconds_ago are required"}), 400
+        olidesk_id = re.sub(r"\s", "", olidesk_id)
+        if not olidesk_id:
+            return jsonify({"error": "olidesk_id is required"}), 400
+        rows.append((olidesk_id, str(c.get("name") or "").strip()[:200],
+                     _time_ago(now, seconds_ago), g.admin_device["name"]))
+
+    db = get_db()
+    db.executemany(
+        """INSERT INTO recents (olidesk_id, name, connected_at, admin_device) VALUES (?, ?, ?, ?)
+           ON CONFLICT(olidesk_id) DO UPDATE SET
+               name = CASE WHEN excluded.name != '' THEN excluded.name ELSE name END,
+               connected_at = excluded.connected_at,
+               admin_device = excluded.admin_device
+           WHERE excluded.connected_at > connected_at""",
+        rows,
+    )
+    db.commit()
+    return jsonify(_recents(db))
+
+
+@app.route("/api/recents/remove", methods=["POST"])
+@require_device_auth
+def remove_recents():
+    ids = (request.get_json(silent=True) or {}).get("olidesk_ids")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return jsonify({"error": "olidesk_ids must be a list"}), 400
+    db = get_db()
+    db.executemany("DELETE FROM recents WHERE olidesk_id = ?", [(i,) for i in ids])
+    db.commit()
+    return jsonify(_recents(db))
+
+
+def _machine_names(db, olidesk_id):
+    """The machine's current name and group path ("Customer / Site"), from
+    the address book, or just its name from the recent connections."""
+    client = db.execute(
+        "SELECT name, group_id FROM clients WHERE replace(olidesk_id, ' ', '') = ?",
+        (olidesk_id,),
+    ).fetchone()
+    if client is None:
+        recent = db.execute(
+            "SELECT name FROM recents WHERE olidesk_id = ?", (olidesk_id,)
+        ).fetchone()
+        return (recent["name"] if recent else None), None
+    path, seen, group_id = [], set(), client["group_id"]
+    while group_id is not None and group_id not in seen:
+        seen.add(group_id)
+        group = db.execute(
+            "SELECT name, parent_id FROM groups WHERE id = ?", (group_id,)
+        ).fetchone()
+        path.insert(0, group["name"])
+        group_id = group["parent_id"]
+    return client["name"], " / ".join(path) or None
+
+
+@app.route("/api/sessions", methods=["POST"])
+@require_device_auth
+def report_sessions():
+    """Adds or updates sessions of the calling admin device. Each is sent
+    when it starts, every few minutes, and when it ends (src/session_log.rs)."""
+    data = request.get_json(silent=True)
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, list):
+        return jsonify({"error": "sessions must be a list"}), 400
+    for s in sessions:
+        if not isinstance(s, dict) or not all(
+            isinstance(s.get(k), str) and s[k].strip() for k in ("uuid", "olidesk_id", "conn_type")
+        ) or not all(
+            type(s.get(k)) is int and 0 <= s[k] < 2 ** 53
+            for k in ("started_seconds_ago", "ended_seconds_ago", "connected_seconds")
+        ):
+            return jsonify({"error": "invalid session"}), 400
+
+    now = datetime.now(timezone.utc)
+    device = g.admin_device
+    db = get_db()
+    for s in sessions:
+        olidesk_id = re.sub(r"\s", "", s["olidesk_id"])
+        name, group_name = _machine_names(db, olidesk_id)
+        db.execute(
+            """INSERT INTO session_log
+                   (uuid, olidesk_id, name, group_name, admin_device_id, admin_device,
+                    conn_type, started_at, ended_at, connected_seconds)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(uuid) DO UPDATE SET
+                   ended_at = excluded.ended_at,
+                   connected_seconds = excluded.connected_seconds
+               WHERE admin_device_id = excluded.admin_device_id
+                 AND excluded.connected_seconds > connected_seconds""",
+            (s["uuid"], olidesk_id, name, group_name, device["id"], device["name"],
+             s["conn_type"][:50], _time_ago(now, s["started_seconds_ago"]),
+             _time_ago(now, s["ended_seconds_ago"]), s["connected_seconds"]),
+        )
+    db.commit()
+    return jsonify({"received": len(sessions)})
+
+
+@app.route("/api/sessions", methods=["GET"])
+@require_device_auth
+def get_sessions():
+    """Sessions that started from ?from= up to but not including ?to=, oldest
+    first. Both are ISO times with a UTC offset."""
+    try:
+        bounds = [datetime.fromisoformat(request.args[k]) for k in ("from", "to")]
+        if any(b.tzinfo is None for b in bounds):
+            raise ValueError("no UTC offset")
+        bounds = [b.astimezone(timezone.utc).isoformat(timespec="milliseconds") for b in bounds]
+    except (KeyError, ValueError, OverflowError):
+        return jsonify({"error": "from and to must be ISO times with a UTC offset"}), 400
+    rows = get_db().execute(
+        """SELECT olidesk_id, name, group_name, admin_device, conn_type,
+                  started_at, ended_at, connected_seconds
+           FROM session_log WHERE started_at >= ? AND started_at < ? ORDER BY started_at""",
+        bounds,
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
 
 
 @app.route("/api/clients/register", methods=["POST"])
